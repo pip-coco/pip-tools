@@ -99,7 +99,7 @@
 
   <!-- 話した内容 -->
   <section class="card">
-    <textarea id="text" placeholder="下のマイクを押して、今日あったことを話してください。&#10;もう一度押すと止まって、そのまま送ります。"></textarea>
+    <textarea id="text" placeholder="下のマイクを押して、今日あったことを話してください。&#10;■ で止めて、よければ「送る」を押します。"></textarea>
     <div class="interim" id="interim"></div>
   </section>
   <div class="status" id="status"></div>
@@ -109,7 +109,8 @@
 <footer>
   <button id="mic" aria-label="録音の開始と停止">🎙</button>
   <div class="row">
-    <button class="btn" id="clearBtn">消す</button>
+    <button class="btn" id="undoBtn">一つ戻る</button>
+    <button class="btn" id="clearBtn">全部消す</button>
     <button class="btn primary" id="sendBtn">送る</button>
   </div>
 </footer>
@@ -204,36 +205,63 @@ async function sendCurrent(){
     state.queue.push(memo);
     setStatus(e.message === 'offline' || e instanceof TypeError ? '電波がないので端末にためました' : e.message, e instanceof TypeError || e.message==='offline' ? 'warn' : 'err');
   }
-  $('text').value = ''; state.draft = ''; save(); showQueue();
+  chunks = []; liveSegs = []; render(); showQueue();
   $('sendBtn').disabled = false;
   flushQueue();
 }
 
 /* ---------- 音声認識 ----------
-   Android の Chrome は無音が続くと勝手に止まるので、
-   録音中は止まるたびに自動で再開して、確定した文をつなげていく。 */
+   ・録音は「止める」を押すまで続ける。Android の Chrome は無音が数秒続くと
+     勝手に区切るので、区切れたら自動で聞き直す（秒数はブラウザ側の仕様で変えられない）。
+   ・止めても送らない。送るのは「送る」ボタンだけ（誤送信を防ぐ）。
+   ・1回の区切りごとに「かたまり」として覚えておき、「一つ戻る」で最後のかたまりだけ消せる。 */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, recording = false;
+let rec = null, recording = false, timer = null, startedAt = 0;
+let chunks = state.draft ? [state.draft] : [];  // 確定した文のかたまり
+let liveSegs = [];                               // 今聞いている区切りの確定文
+
+// かたまり＋聞き取り中の文をテキスト欄に表示する
+function render(){
+  const all = chunks.concat(liveSegs.length ? [liveSegs.join(' ')] : []);
+  $('text').value = all.join('\n');
+  state.draft = chunks.join('\n'); save();
+  $('undoBtn').disabled = !chunks.length && !liveSegs.length;
+}
+// 聞いている区切りを確定してかたまりにする
+function commitLive(){
+  const t = liveSegs.join(' ').trim();
+  if (t) chunks.push(t);
+  liveSegs = [];
+}
 
 function startRec(){
   if (!SR) { setStatus('この端末では音声認識が使えません。キーボードのマイクで入力してください', 'err'); return; }
-  recording = true;
+  recording = true; startedAt = Date.now();
   $('mic').classList.add('rec'); $('mic').textContent = '■';
-  setStatus('聞いています… 終わったらもう一度押してください');
+  tick(); timer = setInterval(tick, 1000);
   runOnce();
+}
+// 録音中の経過時間を表示する
+function tick(){
+  const s = Math.floor((Date.now()-startedAt)/1000);
+  setStatus(`● 録音中 ${Math.floor(s/60)}:${pad(s%60)}　止めるときは ■ を押す`, 'err');
 }
 function runOnce(){
   rec = new SR();
   rec.lang = 'ja-JP';
   rec.interimResults = true;
-  rec.continuous = false;   // 一区切りずつ確定させる（Android で文が重複しにくい）
+  rec.continuous = true;   // できるだけ長く聞き続ける
   rec.onresult = ev => {
-    let interim = '';
-    for (let i = ev.resultIndex; i < ev.results.length; i++) {
-      const r = ev.results[i];
-      if (r.isFinal) appendText(r[0].transcript);
-      else interim += r[0].transcript;
+    // Android では確定文が前の文を含んで重複することがあるので、含んでいたら置き換える
+    const segs = []; let interim = '';
+    for (let i = 0; i < ev.results.length; i++) {
+      const r = ev.results[i], t = r[0].transcript.trim();
+      if (!r.isFinal) { interim += t; continue; }
+      if (segs.length && t.startsWith(segs[segs.length-1])) segs[segs.length-1] = t;
+      else if (t) segs.push(t);
     }
+    liveSegs = segs;
+    render();
     $('interim').textContent = interim;
   };
   rec.onerror = ev => {
@@ -241,47 +269,50 @@ function runOnce(){
       recording = false;
       setStatus('マイクが許可されていません。アドレスバー左のアイコンから許可してください', 'err');
     }
-    // no-speech / aborted などは onend で再開する
   };
   rec.onend = () => {
     $('interim').textContent = '';
-    if (recording) { try { runOnce(); } catch { setTimeout(runOnce, 300); } }
+    commitLive(); render();
+    if (recording) { setTimeout(() => { if (recording) runOnce(); }, 150); }
     else finishRec();
   };
-  rec.start();
+  try { rec.start(); } catch { setTimeout(() => { if (recording) runOnce(); }, 500); }
 }
 function stopRec(){
   recording = false;
   try { rec && rec.stop(); } catch { finishRec(); }
+  setTimeout(() => { if ($('mic').classList.contains('rec')) finishRec(); }, 1500); // 念のため
 }
 function finishRec(){
+  clearInterval(timer);
   $('mic').classList.remove('rec'); $('mic').textContent = '🎙';
-  // 止めたらそのまま送る（「言って終わり」）
-  if ($('text').value.trim()) sendCurrent(); else setStatus('');
-}
-function appendText(t){
-  t = t.trim(); if (!t) return;
-  const ta = $('text');
-  let prev = ta.value.replace(/\s+$/,'');
-  // 前の文に句点がなければ「。」を足してから改行でつなぐ
-  if (prev && !/[。！？!?、]$/.test(prev)) prev += '。';
-  ta.value = prev ? prev + '\n' + t : t;
-  state.draft = ta.value; save();
+  if (chunks.length) setStatus('止めました。続けるならもう一度 🎙、よければ「送る」');
 }
 
 // ---- ボタンの動き ----
 $('mic').onclick = () => recording ? stopRec() : startRec();
-$('sendBtn').onclick = sendCurrent;
+$('sendBtn').onclick = () => {
+  // 録音中なら止めて、最後の文が確定するのを少し待ってから送る
+  if (recording) { stopRec(); setTimeout(sendCurrent, 800); } else sendCurrent();
+};
 $('gear').onclick = () => openSettings(!$('settings').classList.contains('open'));
 
-// 「消す」は元に戻せるようにする
-let undoText = '';
-$('clearBtn').onclick = () => {
-  const ta = $('text');
-  if (ta.value) { undoText = ta.value; ta.value=''; state.draft=''; save(); $('clearBtn').textContent='元に戻す'; setTimeout(()=>{ $('clearBtn').textContent='消す'; undoText=''; }, 6000); }
-  else if (undoText) { ta.value = undoText; state.draft = undoText; save(); undoText=''; $('clearBtn').textContent='消す'; }
+// 「一つ戻る」：最後のかたまりだけ消す
+$('undoBtn').onclick = () => {
+  if (liveSegs.length) liveSegs.pop(); else chunks.pop();
+  render(); setStatus('一つ戻しました');
 };
-$('text').oninput = () => { state.draft = $('text').value; save(); };
+// 「全部消す」：6秒以内ならもう一度押して元に戻せる
+let undoAll = null;
+$('clearBtn').onclick = () => {
+  if (undoAll) { chunks = undoAll; undoAll = null; render(); $('clearBtn').textContent='全部消す'; setStatus('元に戻しました'); return; }
+  if (!chunks.length && !liveSegs.length) return;
+  commitLive(); undoAll = chunks; chunks = []; render();
+  $('clearBtn').textContent = '元に戻す'; setStatus('全部消しました');
+  setTimeout(() => { undoAll = null; $('clearBtn').textContent='全部消す'; }, 6000);
+};
+// 手で直したら、その内容を1つのかたまりとして扱う
+$('text').oninput = () => { chunks = $('text').value ? [$('text').value] : []; liveSegs = []; state.draft = $('text').value; save(); };
 
 $('saveBtn').onclick = () => {
   state.token = $('token').value.trim();
@@ -300,11 +331,10 @@ $('testBtn').onclick = async () => {
     setStatus(j.permissions && j.permissions.push ? 'つながりました。書き込みもできます' : 'つながりましたが、書き込み権限がありません（Contents を Read and write に）', j.permissions && j.permissions.push ? 'ok' : 'warn');
   } catch { setStatus('つながりませんでした。鍵か送り先を確認してください', 'err'); }
 };
-
 // ---- 起動時 ----
 $('token').value = state.token;
 $('repo').value = state.repo;
-$('text').value = state.draft || '';
+render();
 if (!state.token) openSettings(true);
 showQueue();
 flushQueue();
