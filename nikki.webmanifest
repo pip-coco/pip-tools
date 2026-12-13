@@ -1,0 +1,20 @@
+{
+  "id": "nikki",
+  "name": "ネタ帳マイク",
+  "short_name": "ネタ帳マイク",
+  "start_url": "nikki.html",
+  "scope": "nikki.html",
+  "display": "standalone",
+  "background_color": "#F1F0EC",
+  "theme_color": "#2F5D50",
+  "lang": "ja",
+  "icons": [
+    { "src": "icons/nikki-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icons/nikki-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "share_target": {
+    "action": "nikki.html",
+    "method": "GET",
+    "params": { "title": "title", "text": "text", "url": "url" }
+  }
+}

@@ -6,6 +6,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2F5D50">
 <meta name="robots" content="noindex">
+<link rel="manifest" href="nikki.webmanifest">
+<link rel="icon" href="icons/nikki-192.png">
+<link rel="apple-touch-icon" href="icons/nikki-192.png">
 <style>
   /* ===== 色の定義（ライト） ===== */
   :root{
@@ -158,7 +161,8 @@ function toBase64(str){
 // ---- GitHub に1件保存する（成功で true） ----
 async function putToGitHub(memo){
   const path = `inbox/${memo.file}.md`;
-  const body = `# 音声メモ ${memo.label}\n\n${memo.text.trim()}\n`;
+  const from = memo.from ? `（${memo.from}から）` : '';
+  const body = `# 音声メモ ${memo.label}${from}\n\n${memo.text.trim()}\n`;
   const res = await fetch(`https://api.github.com/repos/${state.repo}/contents/${encodeURIComponent(path).replace(/%2F/g,'/')}`, {
     method:'PUT',
     headers:{
@@ -193,7 +197,8 @@ async function sendCurrent(){
   const text = $('text').value.trim();
   if (!text) { setStatus('まだ何も入っていません', 'warn'); return; }
   if (!state.token) { openSettings(true); setStatus('最初に鍵を登録してください', 'warn'); return; }
-  const memo = Object.assign({text}, stamp(new Date()));
+  const memo = Object.assign({text, from: sharedFrom}, stamp(new Date()));
+  sharedFrom = '';
   $('sendBtn').disabled = true;
   setStatus('送っています…');
   try {
@@ -217,6 +222,7 @@ async function sendCurrent(){
    ・1回の区切りごとに「かたまり」として覚えておき、「一つ戻る」で最後のかたまりだけ消せる。 */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, recording = false, timer = null, startedAt = 0;
+let sharedFrom = '';  // 他のアプリから受け取ったときの出どころ
 let chunks = state.draft ? [state.draft] : [];  // 確定した文のかたまり
 let liveSegs = [];                               // 今聞いている区切りの確定文
 
@@ -239,6 +245,7 @@ function startRec(){
   recording = true; startedAt = Date.now();
   $('mic').classList.add('rec'); $('mic').textContent = '■';
   tick(); timer = setInterval(tick, 1000);
+  keepScreenOn();
   runOnce();
 }
 // 録音中の経過時間を表示する
@@ -285,9 +292,37 @@ function stopRec(){
 }
 function finishRec(){
   clearInterval(timer);
+  releaseScreen();
   $('mic').classList.remove('rec'); $('mic').textContent = '🎙';
   if (chunks.length) setStatus('止めました。続けるならもう一度 🎙、よければ「送る」');
 }
+
+/* ---------- 他のアプリから「共有」で受け取る ----------
+   Pixel のレコーダーで「共有 → 文字起こし → ネタ帳マイク」を選ぶと、
+   nikki.html?text=... で開かれるので、その文をテキスト欄に入れる（送るのは確認してから）。 */
+function receiveShared(){
+  const q = new URLSearchParams(location.search);
+  const text = [q.get('title'), q.get('text'), q.get('url')].filter(Boolean).join('\n').trim();
+  if (!text) return;
+  chunks.push(text); sharedFrom = 'レコーダー';
+  history.replaceState(null, '', location.pathname);  // 再読み込みで二重に入らないように
+  setTimeout(() => setStatus('受け取りました。確認して「送る」を押してください', 'ok'), 0);
+}
+
+/* ---------- 録音中は画面を消さない（Screen Wake Lock） ----------
+   画面が消えると Chrome は録音を止めてしまうので、録音中だけ画面をつけたままにする。
+   別のアプリに切り替えると解除されるので、戻ってきたら取り直す。 */
+let wakeLock = null;
+async function keepScreenOn(){
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+function releaseScreen(){
+  try { wakeLock && wakeLock.release(); } catch {}
+  wakeLock = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && recording) keepScreenOn();
+});
 
 // ---- ボタンの動き ----
 $('mic').onclick = () => recording ? stopRec() : startRec();
@@ -334,11 +369,14 @@ $('testBtn').onclick = async () => {
 // ---- 起動時 ----
 $('token').value = state.token;
 $('repo').value = state.repo;
+receiveShared();
 render();
 if (!state.token) openSettings(true);
 showQueue();
 flushQueue();
 window.addEventListener('online', flushQueue);
+// アプリとしてインストールできるようにする
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('nikki-sw.js', {scope: 'nikki.html'}).catch(() => {});
 </script>
 </body>
 </html>
