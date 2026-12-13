@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ネタ帳マイク</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2F5D50">
+<meta name="robots" content="noindex">
+<style>
+  /* ===== 色の定義（ライト） ===== */
+  :root{
+    --bg:#F1F0EC; --surface:#FFFFFF; --fg:#1F2321; --muted:#68706B;
+    --line:#DDDBD4; --accent:#2F5D50; --accent-soft:#E3EEEA;
+    --rec:#C2412D; --ok:#2F7D3A; --warn:#A15C00;
+  }
+  /* ===== ダークモード（端末の設定に追従） ===== */
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#141716; --surface:#1E2220; --fg:#ECEEEC; --muted:#9AA39E;
+      --line:#323835; --accent:#7FC2AE; --accent-soft:#22332D;
+      --rec:#F07A64; --ok:#7BCB86; --warn:#E3A857;
+    }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    background:var(--bg);color:var(--fg);
+    font:16px/1.7 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;
+    display:flex;flex-direction:column;min-height:100dvh;
+    padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  }
+  header{display:flex;align-items:center;justify-content:space-between;padding:12px 16px}
+  header h1{font-size:18px;margin:0;font-weight:700}
+  .icon-btn{min-width:44px;min-height:44px;border:0;background:transparent;color:var(--muted);font-size:22px;border-radius:12px}
+  main{flex:1;display:flex;flex-direction:column;gap:12px;padding:0 16px 16px;overflow:auto}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:14px 16px}
+  textarea{
+    width:100%;min-height:38dvh;resize:vertical;border:0;outline:0;background:transparent;
+    color:var(--fg);font:inherit;font-size:17px
+  }
+  .interim{color:var(--muted)}
+  .status{font-size:15px;color:var(--muted);min-height:1.7em;text-align:center}
+  .status.ok{color:var(--ok)} .status.err{color:var(--rec)} .status.warn{color:var(--warn)}
+  .empty{color:var(--muted);text-align:center;padding:24px 8px}
+  /* ===== 画面下の操作エリア ===== */
+  footer{padding:12px 16px 20px;display:flex;flex-direction:column;align-items:center;gap:10px}
+  #mic{
+    width:104px;height:104px;border-radius:50%;border:0;
+    background:var(--accent);color:#fff;font-size:44px;
+    box-shadow:0 8px 24px -10px rgba(0,0,0,.5);
+  }
+  #mic.rec{background:var(--rec);animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}
+  .row{display:flex;gap:10px;width:100%}
+  .btn{
+    flex:1;min-height:48px;border-radius:12px;border:1px solid var(--line);
+    background:var(--surface);color:var(--fg);font:inherit;font-weight:600
+  }
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn:disabled{opacity:.45}
+  /* ===== 設定パネル ===== */
+  #settings{display:none}
+  #settings.open{display:block}
+  label{display:block;font-weight:600;margin:8px 0 4px}
+  input[type=password],input[type=text]{
+    width:100%;min-height:48px;padding:8px 12px;font:inherit;font-size:16px;
+    border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg)
+  }
+  .hint{font-size:14px;color:var(--muted);margin:6px 0 0}
+  ol.hint{padding-left:1.3em}
+  .queue{font-size:14px;color:var(--warn);text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>ネタ帳マイク</h1>
+  <button class="icon-btn" id="gear" aria-label="設定">⚙</button>
+</header>
+
+<main>
+  <!-- 設定（初回だけ開く） -->
+  <section class="card" id="settings">
+    <label for="token">GitHub の鍵（トークン）</label>
+    <input type="password" id="token" autocomplete="off" placeholder="github_pat_ で始まる文字列">
+    <p class="hint">この端末の中にだけ保存されます。ページには入っていません。</p>
+    <label for="repo">送り先</label>
+    <input type="text" id="repo" value="pip-coco/note-neta">
+    <div class="row" style="margin-top:12px">
+      <button class="btn" id="testBtn">つながるか確認</button>
+      <button class="btn primary" id="saveBtn">保存</button>
+    </div>
+    <ol class="hint">
+      <li>GitHub アプリではなく Chrome で github.com/settings/personal-access-tokens/new を開く</li>
+      <li>Repository access →「Only select repositories」で note-neta だけ選ぶ</li>
+      <li>Permissions → Contents を「Read and write」にする</li>
+      <li>Generate token → 表示された文字列をコピーしてここに貼る</li>
+    </ol>
+  </section>
+
+  <!-- 話した内容 -->
+  <section class="card">
+    <textarea id="text" placeholder="下のマイクを押して、今日あったことを話してください。&#10;もう一度押すと止まって、そのまま送ります。"></textarea>
+    <div class="interim" id="interim"></div>
+  </section>
+  <div class="status" id="status"></div>
+  <div class="queue" id="queue"></div>
+</main>
+
+<footer>
+  <button id="mic" aria-label="録音の開始と停止">🎙</button>
+  <div class="row">
+    <button class="btn" id="clearBtn">消す</button>
+    <button class="btn primary" id="sendBtn">送る</button>
+  </div>
+</footer>
+
+<script>
+/* =========================================================
+   ネタ帳マイク
+   話す → Chrome の音声認識で文字にする → GitHub の note-neta/inbox/ に保存
+   鍵（トークン）は localStorage にだけ置く。ページ本体に秘密は入れない。
+   ========================================================= */
+const KEY = 'nikki.v1';         // 設定・送れなかったメモの保存先
+const $ = id => document.getElementById(id);
+
+// ---- 保存データの読み書き（壊れていても落とさない） ----
+function load(){
+  try { return Object.assign({token:'', repo:'pip-coco/note-neta', queue:[], draft:''}, JSON.parse(localStorage.getItem(KEY)) || {}); }
+  catch { return {token:'', repo:'pip-coco/note-neta', queue:[], draft:''}; }
+}
+function save(){ try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }
+let state = load();
+
+// ---- 画面の表示 ----
+function setStatus(msg, kind=''){ const s=$('status'); s.textContent=msg; s.className='status '+kind; }
+function showQueue(){
+  $('queue').textContent = state.queue.length ? `送れていないメモが ${state.queue.length} 件あります（つながったら自動で送ります）` : '';
+}
+function openSettings(open){ $('settings').classList.toggle('open', open); }
+
+// ---- 日付と時刻（端末の時刻＝日本時間） ----
+function pad(n){ return String(n).padStart(2,'0'); }
+function stamp(d){
+  return {
+    file: `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`,
+    label: `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  };
+}
+
+// ---- 日本語を GitHub API 用の base64 にする ----
+function toBase64(str){
+  const bytes = new TextEncoder().encode(str);
+  let bin=''; bytes.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin);
+}
+
+// ---- GitHub に1件保存する（成功で true） ----
+async function putToGitHub(memo){
+  const path = `inbox/${memo.file}.md`;
+  const body = `# 音声メモ ${memo.label}\n\n${memo.text.trim()}\n`;
+  const res = await fetch(`https://api.github.com/repos/${state.repo}/contents/${encodeURIComponent(path).replace(/%2F/g,'/')}`, {
+    method:'PUT',
+    headers:{
+      'Authorization':`Bearer ${state.token}`,
+      'Accept':'application/vnd.github+json',
+      'X-GitHub-Api-Version':'2022-11-28'
+    },
+    body: JSON.stringify({ message:`inbox: ${memo.label} の音声メモ`, content: toBase64(body) })
+  });
+  if (res.ok) return true;
+  if (res.status === 422) { memo.file += '-2'; return putToGitHub(memo); } // 同じ名前があったら名前を変えて再送
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    throw new Error('鍵が使えません。設定で鍵と送り先を確認してください');
+  }
+  throw new Error('送信に失敗しました（' + res.status + '）');
+}
+
+// ---- 送れなかったメモをまとめて再送 ----
+async function flushQueue(){
+  if (!state.token || !state.queue.length || !navigator.onLine) { showQueue(); return; }
+  const rest = [];
+  for (const memo of state.queue) {
+    try { await putToGitHub(memo); } catch { rest.push(memo); }
+  }
+  const sent = state.queue.length - rest.length;
+  state.queue = rest; save(); showQueue();
+  if (sent) setStatus(`ためていたメモを ${sent} 件送りました`, 'ok');
+}
+
+// ---- 今のテキストを送る ----
+async function sendCurrent(){
+  const text = $('text').value.trim();
+  if (!text) { setStatus('まだ何も入っていません', 'warn'); return; }
+  if (!state.token) { openSettings(true); setStatus('最初に鍵を登録してください', 'warn'); return; }
+  const memo = Object.assign({text}, stamp(new Date()));
+  $('sendBtn').disabled = true;
+  setStatus('送っています…');
+  try {
+    if (!navigator.onLine) throw new Error('offline');
+    await putToGitHub(memo);
+    setStatus(`送りました（${memo.label}）`, 'ok');
+  } catch (e) {
+    // 電波がない等で失敗したら端末にためておき、あとで自動再送
+    state.queue.push(memo);
+    setStatus(e.message === 'offline' || e instanceof TypeError ? '電波がないので端末にためました' : e.message, e instanceof TypeError || e.message==='offline' ? 'warn' : 'err');
+  }
+  $('text').value = ''; state.draft = ''; save(); showQueue();
+  $('sendBtn').disabled = false;
+  flushQueue();
+}
+
+/* ---------- 音声認識 ----------
+   Android の Chrome は無音が続くと勝手に止まるので、
+   録音中は止まるたびに自動で再開して、確定した文をつなげていく。 */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, recording = false;
+
+function startRec(){
+  if (!SR) { setStatus('この端末では音声認識が使えません。キーボードのマイクで入力してください', 'err'); return; }
+  recording = true;
+  $('mic').classList.add('rec'); $('mic').textContent = '■';
+  setStatus('聞いています… 終わったらもう一度押してください');
+  runOnce();
+}
+function runOnce(){
+  rec = new SR();
+  rec.lang = 'ja-JP';
+  rec.interimResults = true;
+  rec.continuous = false;   // 一区切りずつ確定させる（Android で文が重複しにくい）
+  rec.onresult = ev => {
+    let interim = '';
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      const r = ev.results[i];
+      if (r.isFinal) appendText(r[0].transcript);
+      else interim += r[0].transcript;
+    }
+    $('interim').textContent = interim;
+  };
+  rec.onerror = ev => {
+    if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+      recording = false;
+      setStatus('マイクが許可されていません。アドレスバー左のアイコンから許可してください', 'err');
+    }
+    // no-speech / aborted などは onend で再開する
+  };
+  rec.onend = () => {
+    $('interim').textContent = '';
+    if (recording) { try { runOnce(); } catch { setTimeout(runOnce, 300); } }
+    else finishRec();
+  };
+  rec.start();
+}
+function stopRec(){
+  recording = false;
+  try { rec && rec.stop(); } catch { finishRec(); }
+}
+function finishRec(){
+  $('mic').classList.remove('rec'); $('mic').textContent = '🎙';
+  // 止めたらそのまま送る（「言って終わり」）
+  if ($('text').value.trim()) sendCurrent(); else setStatus('');
+}
+function appendText(t){
+  t = t.trim(); if (!t) return;
+  const ta = $('text');
+  let prev = ta.value.replace(/\s+$/,'');
+  // 前の文に句点がなければ「。」を足してから改行でつなぐ
+  if (prev && !/[。！？!?、]$/.test(prev)) prev += '。';
+  ta.value = prev ? prev + '\n' + t : t;
+  state.draft = ta.value; save();
+}
+
+// ---- ボタンの動き ----
+$('mic').onclick = () => recording ? stopRec() : startRec();
+$('sendBtn').onclick = sendCurrent;
+$('gear').onclick = () => openSettings(!$('settings').classList.contains('open'));
+
+// 「消す」は元に戻せるようにする
+let undoText = '';
+$('clearBtn').onclick = () => {
+  const ta = $('text');
+  if (ta.value) { undoText = ta.value; ta.value=''; state.draft=''; save(); $('clearBtn').textContent='元に戻す'; setTimeout(()=>{ $('clearBtn').textContent='消す'; undoText=''; }, 6000); }
+  else if (undoText) { ta.value = undoText; state.draft = undoText; save(); undoText=''; $('clearBtn').textContent='消す'; }
+};
+$('text').oninput = () => { state.draft = $('text').value; save(); };
+
+$('saveBtn').onclick = () => {
+  state.token = $('token').value.trim();
+  state.repo = $('repo').value.trim() || 'pip-coco/note-neta';
+  save(); openSettings(false);
+  setStatus(state.token ? '保存しました' : '鍵が空です', state.token ? 'ok' : 'warn');
+  flushQueue();
+};
+$('testBtn').onclick = async () => {
+  const token = $('token').value.trim(), repo = $('repo').value.trim();
+  setStatus('確認しています…');
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}`, {headers:{'Authorization':`Bearer ${token}`,'Accept':'application/vnd.github+json'}});
+    if (!r.ok) throw 0;
+    const j = await r.json();
+    setStatus(j.permissions && j.permissions.push ? 'つながりました。書き込みもできます' : 'つながりましたが、書き込み権限がありません（Contents を Read and write に）', j.permissions && j.permissions.push ? 'ok' : 'warn');
+  } catch { setStatus('つながりませんでした。鍵か送り先を確認してください', 'err'); }
+};
+
+// ---- 起動時 ----
+$('token').value = state.token;
+$('repo').value = state.repo;
+$('text').value = state.draft || '';
+if (!state.token) openSettings(true);
+showQueue();
+flushQueue();
+window.addEventListener('online', flushQueue);
+</script>
+</body>
+</html>
