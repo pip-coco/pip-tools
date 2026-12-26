@@ -192,6 +192,8 @@ def graft_older(main, older):
     return out
 
 
+TOPIX_ETFS = ("1348.T", "1305.T")    # 換算に使うTOPIX連動ETF（優先順）
+
 # TOPIX の実測値（倍率の基準点）。
 # 2026-08-23 に Yahoo!ファイナンス（998405.T の時系列ページ）から取得した終値。
 # Yahoo の ^TPX が 2026-09-28 に 404（銘柄なし）になり、本物の TOPIX が
@@ -205,16 +207,36 @@ TOPIX_ANCHORS = {
 }
 
 
-def calibrate(real, proxy, recent=260, minimum=3):
-    """proxy（例: TOPIX連動ETFの価格）を real（例: TOPIX）の水準に合わせる倍率。
-    同じ日に両方ある点の比の中央値。配当の払い出しで比が季節的に揺れるため、
-    重なりが多ければ直近1年ぶん程度をならして使う。"""
-    both = sorted(d for d in real if d in proxy and proxy[d])
-    both = both[-recent:]
-    if len(both) < minimum:
-        return None, len(both)
-    ratios = sorted(real[d] / proxy[d] for d in both)
-    return ratios[len(ratios) // 2], len(both)
+def etf_to_topix(etf, anchors):
+    """TOPIX連動ETFの価格を TOPIX の水準に直す。戻り値は (換算値, 使った基準点の数)。
+
+    TOPIX ÷ ETF価格 の比は、配当の積み上がりと年々の経費で少しずつ動く
+    （2009年から2026年で約4%）。1つの倍率で全期間を直すと昔も今もずれるので、
+    実測値がある日ごとに比を出し、そのあいだは日数で按分する。"""
+    at = lookup(etf, 7)
+    ks = {}
+    for d in sorted(anchors):
+        px = at(d)
+        if px and d >= min(etf):
+            ks[d] = anchors[d] / px
+    if not ks:
+        return {}, 0
+    mid = sorted(ks.values())[len(ks) // 2]
+    ks = {d: k for d, k in ks.items() if abs(k / mid - 1.0) < 0.1}   # ETF側の値の誤りを基準にしない
+    days = sorted(ks)
+    nums = [dt.date.fromisoformat(d).toordinal() for d in days]
+
+    def rate(d):
+        x = dt.date.fromisoformat(d).toordinal()
+        i = bisect.bisect_left(nums, x)
+        if i == 0:
+            return ks[days[0]]
+        if i == len(nums):
+            return ks[days[-1]]
+        w = (x - nums[i - 1]) / float(nums[i] - nums[i - 1])
+        return ks[days[i - 1]] * (1 - w) + ks[days[i]] * w
+
+    return {d: round(v * rate(d), 2) for d, v in etf.items()}, len(ks)
 
 
 # ---------------------------------------------------------------------------
@@ -224,10 +246,19 @@ def calibrate(real, proxy, recent=260, minimum=3):
 #   日付は取引所の現地時間で決める（UTCのままだと東京の月初が前月末にずれる）。
 # ---------------------------------------------------------------------------
 
+YAHOO_EPOCH = -2208988800          # 1900-01-01（全期間を頼むときの開始日）
+
+
 def yahoo_chart(symbol, rng, interval):
+    # range=max だと、古い銘柄は interval=1mo を頼んでも黙って3ヶ月足が返ってくる
+    # （6月末の値に4月の日付が付いてしまう）。全期間は開始日と終了日で頼む。
+    if rng == "max":
+        window = "period1=%d&period2=%d" % (YAHOO_EPOCH, int(time.time()))
+    else:
+        window = "range=%s" % rng
     for host in ("query2", "query1"):
-        url = ("https://%s.finance.yahoo.com/v8/finance/chart/%s?range=%s&interval=%s"
-               % (host, quote(symbol), rng, interval))
+        url = ("https://%s.finance.yahoo.com/v8/finance/chart/%s?%s&interval=%s"
+               % (host, quote(symbol), window, interval))
         r = get(url, timeout=25, tries=1)
         if r is None:
             continue
@@ -242,7 +273,15 @@ def yahoo_chart(symbol, rng, interval):
                 diag("      %s %s/%s: %s" % (symbol, rng, interval, err[:60]))
             continue
         res = res[0]
-        offset = int((res.get("meta") or {}).get("gmtoffset") or 0)
+        info = res.get("meta") or {}
+        got = info.get("dataGranularity") or interval
+        if got != interval:                          # 頼んだ足と違うと日付がずれるので使わない
+            diag("      %s %s/%s: %s足が返ってきたので使わない" % (symbol, rng, interval, got))
+            continue
+        offset = int(info.get("gmtoffset") or 0)
+        if interval != "1d":
+            # gmtoffset は「いま」の時差。夏時間の月は1時間ずれて前日（前月）に落ちるので余裕を足す
+            offset += 2 * 3600
         stamps = res.get("timestamp") or []
         quotes = ((res.get("indicators") or {}).get("quote") or [{}])[0]
         closes = quotes.get("close") or []
@@ -272,10 +311,14 @@ def fetch_yahoo(symbols):
         if not (monthly or weekly or daily):
             diag("      %s: 取れず" % sym)
             continue
+        # 日足がある期間は日足だけを使う。週足・月足の途中経過には今日の日付が付くので、
+        # 混ぜると休みの日に「その日の値」があるように見えてしまう。
+        first_daily = min(daily) if daily else "9999-12-31"
         merged = {}
         merged.update(monthly)
-        merged.update(weekly)
-        merged.update(daily)                         # 細かいものほど優先
+        merged.update(weekly)                        # 細かいものほど優先
+        merged = {d: v for d, v in merged.items() if d < first_daily}
+        merged.update(daily)
         diag("      %s: 月足%d + 週足%d + 日足%d → %d点 (%s)"
              % (sym, len(monthly), len(weekly), len(daily), len(merged), span(merged)))
         return merged
@@ -571,13 +614,20 @@ def fetch_shiller():
         v = row[i]
         return float(v) if isinstance(v, (int, float)) else None
 
+    # 日付の列は2種類ある。「1871.01」（小数第2位が月）と、
+    # 「1871.0417」（年のどこかを小数で表す。1月=0.0417, 2月=0.125 …）。
+    # 取り違えると1月が4月、2月が12月になり、残りの月は消えるので、中身で見分ける。
+    stamps = [cell(row, col["date"]) for row in rows]
+    fractional = any(d - int(d) > 0.125 for d in stamps if d is not None and 1871 <= d < 2200)
+    diag("      Shiller: 日付の列は%s" % ("年の小数（.0417=1月）" if fractional else "年.月"))
+
     price, earn, cpi, gs10, cape_col, per = {}, {}, {}, {}, {}, {}
     for row in rows:
         d = cell(row, col["date"])
         if d is None:
             continue
         year = int(d)                                # 1871.01 のような小数。小数第2位が月
-        month = int(round((d - year) * 100))
+        month = int((d - year) * 12) + 1 if fractional else int(round((d - year) * 100))
         if year < 1871 or not 1 <= month <= 12:
             continue
         date = "%04d-%02d-01" % (year, month)
@@ -739,6 +789,42 @@ def to_yoy(monthly):
 
 
 # ---------------------------------------------------------------------------
+# 取得先 9: JPX（TOPIX の公表値。年末値と、直近の月末値）
+#   日次は無料で配られていないので、ETFからの換算を較正する基準点として使う。
+# ---------------------------------------------------------------------------
+
+def fetch_jpx_topix():
+    out = {}
+    r = get("https://www.jpx.co.jp/markets/indices/topix/tvdivq00000030ne-att/topixyear_j.xls",
+            timeout=30, tries=2)
+    try:
+        rows = _excel_rows(r.content) if r is not None else []
+    except Exception as e:                           # noqa: BLE001
+        diag("      JPX 年次表: 読めず %s" % type(e).__name__)
+        rows = []
+    for row in rows:                                 # 和暦, 西暦, 年初, 最高, 月日, 最低, 月日, 年末
+        if len(row) < 8 or not all(isinstance(row[i], (int, float)) for i in (1, 3, 5, 7)):
+            continue
+        year, high, low, last = int(row[1]), row[3], row[5], row[7]
+        # 今年の行は「年末」ではなく途中の月末なので使わない
+        if 1949 <= year < TODAY.year and 0 < low <= last <= high:
+            out["%04d-12-31" % year] = float(last)
+    n_year = len(out)
+
+    r = get("https://www.jpx.co.jp/automation/markets/indices/related/report/files/"
+            "monthlyindexreport_j.csv", timeout=30, tries=2)
+    for line in decode_jp(r.content).splitlines() if r is not None else []:
+        cells = [c.strip().strip('"') for c in line.split(",")]   # 日付, 指数名称, 指数値, …
+        if len(cells) >= 3 and cells[1] == "TOPIX" and re.match(r"^\d{8}$", cells[0]):
+            try:
+                out[from_int_date(cells[0])] = float(cells[2])
+            except ValueError:
+                continue
+    diag("  TOPIX 公表値 ← JPX : 年末 %d点 + 月末 %d点 (%s)" % (n_year, len(out) - n_year, span(out)))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 下調べ（データには使わない。構造を記録するだけ）
 #   次の改修で過去データを取り込むための偵察。結果は status の diag に残る。
 # ---------------------------------------------------------------------------
@@ -767,33 +853,6 @@ def probe_nikkei_archive():
     diag("  [偵察] 日経PERアーカイブ: 部品 %d 個" % len(seen))
     for f in seen[:25]:
         diag("    " + f)
-
-
-def probe_jpx_topix():
-    """JPX の TOPIX 長期データ（年次表・月次レポート）の中身の形を記録する。"""
-    url = "https://www.jpx.co.jp/markets/indices/topix/tvdivq00000030ne-att/topixyear_j.xls"
-    r = get(url, timeout=30, tries=1)
-    if r is None:
-        diag("  [偵察] JPX topixyear: 取れず [%s]" % get.last_error)
-    else:
-        try:
-            rows = _excel_rows(r.content)
-            diag("  [偵察] JPX topixyear: %d行" % len(rows))
-            for row in rows[:8] + rows[-3:]:
-                diag("    " + " | ".join(str(c)[:14] for c in row[:10]))
-        except Exception as e:                       # noqa: BLE001
-            diag("  [偵察] JPX topixyear: 読めず %s (%d bytes, 先頭 %r)"
-                 % (type(e).__name__, len(r.content), r.content[:8]))
-    url2 = ("https://www.jpx.co.jp/automation/markets/indices/related/report/files/"
-            "monthlyindexreport_j.csv")
-    r2 = get(url2, timeout=30, tries=1)
-    if r2 is None:
-        diag("  [偵察] JPX 月次指数レポート: 取れず [%s]" % get.last_error)
-    else:
-        lines = [l for l in decode_jp(r2.content).splitlines() if l.strip()]
-        diag("  [偵察] JPX 月次指数レポート: %d行" % len(lines))
-        for l in lines[:6] + lines[-2:]:
-            diag("    " + l[:200])
 
 
 # ---------------------------------------------------------------------------
@@ -848,13 +907,12 @@ def collect():
             diag("  日経平均: 日経公式が Yahoo と食い違うので使わない（%d点で比較）" % n)
     raw["nikkei"] = nk
 
-    print("■ TOPIX（本物＋TOPIX連動ETFで補う）")
-    real = try_sources("topix", [
-        ("Yahoo Finance", lambda: fetch_yahoo(["^TPX", "998405.T", "^TOPX"])),
-    ])
-    etf = fetch_yahoo(["1306.T", "1305.T"])
-    raw["topix"] = real
-    raw["_topix_etf"] = etf                          # 較正と穴埋めに使う（保存はしない）
+    print("■ TOPIX（本物＋TOPIX連動ETFから換算）")
+    raw["topix"] = fetch_yahoo(["^TPX", "998405.T", "^TOPX"])
+    # 1306 は Yahoo 側の分割調整が一部もれていて、10倍・10分の1の日が混じるので使わない。
+    # 1348 は配当が年2回で TOPIX との比が揺れにくい。1305 は突き合わせと2009年より前に使う
+    raw["_topix_etfs"] = [fetch_yahoo([sym]) for sym in TOPIX_ETFS]
+    raw["_topix_official"] = fetch_jpx_topix()
 
     print("■ S&P500")
     spx = try_sources("spx", [("Yahoo Finance", lambda: fetch_yahoo(["^GSPC"]))])
@@ -926,7 +984,7 @@ def collect():
     ]))
 
     print("■ 下調べ（次の改修用）")
-    for probe in (probe_nikkei_archive, probe_jpx_topix):
+    for probe in (probe_nikkei_archive,):
         try:
             probe()
         except Exception as e:                       # noqa: BLE001
@@ -946,6 +1004,16 @@ def to_int_date(iso):
 def from_int_date(n):
     n = int(n)
     return "%04d-%02d-%02d" % (n // 10000, n // 100 % 100, n % 100)
+
+
+def load_topix_official():
+    """これまでに集めた JPX の公表値。月末値は最新の1ヶ月ぶんしか配られないので積み上げる。"""
+    try:
+        with open(OUT_PATH, encoding="utf-8") as f:
+            saved = json.load(f).get("topix_official") or {}
+        return {from_int_date(k): v for k, v in saved.items()}
+    except (OSError, ValueError):
+        return {}
 
 
 def load_previous():
@@ -1047,29 +1115,42 @@ def lookup(col, tol_days):
     return at
 
 
-def splice_topix(real, etf, previous_real):
-    """本物のTOPIXがない日を、TOPIX連動ETFの価格×倍率で埋める。
-    倍率は本物と重なっている日の比から決める。
-    基準にするのは、固定の実測値（TOPIX_ANCHORS）＋前回の保存値＋今回取れた本物。"""
-    ref = dict(TOPIX_ANCHORS)
-    ref.update(previous_real)
-    ref.update(real)
-    k, n = calibrate(ref, etf)
-    if k is None:
-        if etf:
-            diag("  TOPIX: ETFと本物の重なりが%d点しかなく、倍率を決められないので補わない" % n)
+def splice_topix(real, etfs, official):
+    """本物のTOPIXがない日を、TOPIX連動ETFの価格から換算して埋める。
+
+    基準にするのは実測値だけ（TOPIX_ANCHORS・JPXの公表値・今回取れた本物）。
+    前回の保存値は使わない。前回の換算値を本物とみなすと、一度入った誤りが
+    ずっと残り、その前後の日も埋まらなくなるため（2026-12 に実際に起きた）。
+
+    etfs は優先順の [{日付: 価格}, ...]。2本以上あれば突き合わせ、
+    3%以上食い違う日はどちらかの値が壊れている（分割の調整もれなど）ので捨てる。"""
+    anchors = dict(TOPIX_ANCHORS)
+    anchors.update(official)
+    anchors.update(real)
+    made = []
+    for etf in etfs:
+        got, n = etf_to_topix(etf, anchors) if etf else ({}, 0)
+        if got:
+            diag("  TOPIX: ETFから %d点 換算（%s、実測値 %d点で較正）" % (len(got), span(got), n))
+            made.append(got)
+    if not made:
+        diag("  TOPIX: ETFか実測値がなく、換算できない")
         return dict(real), None
-    have = sorted(ref)
-    near = lookup({d: 1 for d in have}, 3)           # 本物が±3日以内にある日は補わない
-    filled = {}
-    for d, v in etf.items():
-        if near(d) is None:
-            filled[d] = round(v * k, 2)
+    filled = dict(made[0])
+    for other in made[1:]:
+        bad = [d for d in filled if d in other and abs(filled[d] / other[d] - 1.0) > 0.03]
+        for d in bad:
+            del filled[d]
+        if bad:
+            diag("  TOPIX: ETFどうしが食い違う %d日を捨てた（%s など）" % (len(bad), bad[0]))
+        filled = graft_older(filled, other)
+    near = lookup({d: 1 for d in real}, 3)           # 本物が直前3日以内にある日は補わない
+    filled = {d: v for d, v in filled.items() if near(d) is None}
     out = dict(filled)
-    out.update(ref)                                  # 実測値（固定の基準点・前回分・今回分）は必ず残す
-    if filled:
-        diag("  TOPIX: ETFから %d点 補った（%s、倍率 %.4f を %d点で較正）"
-             % (len(filled), span(filled), k, n))
+    for d, v in anchors.items():                     # 実測値がある日は実測値にする
+        if d in out:
+            out[d] = v
+    out.update(real)
     return out, (min(filled), max(filled)) if filled else None
 
 
@@ -1111,18 +1192,22 @@ def main():
     previous = load_previous()
     fresh = collect()
 
-    # TOPIX は本物と ETF をつなぐ。倍率の較正には前回保存した本物も使う
-    etf = fresh.pop("_topix_etf", {})
+    # TOPIX は本物と ETF をつなぐ。倍率の較正には実測値だけを使う
+    etfs = fresh.pop("_topix_etfs", [])
+    official = load_topix_official()
+    official.update(fresh.pop("_topix_official", {}))
     real_topix = fresh.get("topix", {})
-    topix, filled_span = splice_topix(real_topix, etf, previous.get("topix", {}))
+    topix, filled_span = splice_topix(real_topix, etfs, official)
     fresh["topix"] = topix
+    if topix:
+        previous.pop("topix", None)                  # 全期間を作り直せたので前回の換算値は残さない
+    else:
+        NOTES.append("TOPIX を取得できませんでした（前回値を保持）")
     if filled_span and real_topix:
-        META["topix"]["source"] = ("Yahoo Finance ^TPX（%s〜%s は TOPIX連動ETF 1306 から換算）"
+        META["topix"]["source"] = ("Yahoo Finance ^TPX（%s〜%s は TOPIX連動ETF から換算）"
                                    % (filled_span[0][:7], filled_span[1][:7]))
     elif filled_span:
-        # 本物の TOPIX が今回1点も取れなかった日。ほぼ全部が換算値であることを正直に書く
-        META["topix"]["source"] = ("TOPIX連動ETF 1306 から換算（本物の TOPIX の取得先が不通のため。"
-                                   "倍率は実測値で較正）")
+        META["topix"]["source"] = "TOPIX連動ETF（1348・1305）から換算し、JPX公表の年末値・月末値で較正"
 
     # 派生指標は毎回計算し直すので、前回ぶんは持ち越さない
     for k in DERIVED:
@@ -1153,6 +1238,7 @@ def main():
         "notes": NOTES,
         "meta": META,
         "series": series,
+        "topix_official": {str(to_int_date(d)): official[d] for d in sorted(official)},
     }
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
