@@ -76,9 +76,17 @@ def true_topix(d):
 
 
 def true_etf(d):
-    # TOPIX連動ETFは TOPIX のおよそ 1/10。配当の積み上がりで年に±1%ほど揺れる
-    season = 1.0 + 0.01 * math.sin(2 * math.pi * d.timetuple().tm_yday / 365.0)
-    return round(true_topix(d) / 10.0 * season, 2)
+    # TOPIX連動ETF。配当の積み上がりで年に±0.5%ほど揺れ、年々 TOPIX より少しずつ高くなる
+    season = 1.0 + 0.005 * math.sin(2 * math.pi * d.timetuple().tm_yday / 365.0)
+    return round(true_topix(d) * season * 1.0025 ** years_since(d, 2009), 2)
+
+
+def broken_etf(d):
+    # 分割の調整もれ（2026-03 と 2014年以前に 1306 で実際にあった、10倍・10分の1の値）
+    return round(true_etf(d) * (0.1 if d in BROKEN_DAYS else 1.0), 2)
+
+
+BROKEN_DAYS = (dt.date(2015, 3, 31), dt.date(2018, 6, 30))
 
 
 def true_spx(d):
@@ -98,11 +106,11 @@ def true_usdjpy(d):
 
 # 取得先ごとの「いつから持っているか」
 YAHOO_START = {"^N225": dt.date(1965, 1, 5), "^TPX": dt.date(2021, 4, 1),
-               "1306.T": dt.date(2001, 7, 13), "^GSPC": dt.date(1927, 12, 30), "^NDX": dt.date(1985, 10, 1),
+               "1348.T": dt.date(2009, 5, 14), "1305.T": dt.date(2001, 7, 13), "^GSPC": dt.date(1927, 12, 30), "^NDX": dt.date(1985, 10, 1),
                "JPY=X": dt.date(1996, 10, 30)}
-YAHOO_TRUE = {"^N225": true_nikkei, "^TPX": true_topix, "1306.T": true_etf,
+YAHOO_TRUE = {"^N225": true_nikkei, "^TPX": true_topix, "1348.T": broken_etf, "1305.T": true_etf,
               "^GSPC": true_spx, "^NDX": true_ndx, "JPY=X": true_usdjpy}
-YAHOO_OFFSET = {"^N225": 32400, "^TPX": 32400, "1306.T": 32400,   # 東京 UTC+9
+YAHOO_OFFSET = {"^N225": 32400, "^TPX": 32400, "1348.T": 32400, "1305.T": 32400,   # 東京 UTC+9
                 "^GSPC": -14400, "^NDX": -14400, "JPY=X": 3600}
 
 
@@ -112,6 +120,12 @@ def month_end(d):
 
 
 def yahoo_payload(symbol, rng, interval):
+    if (rng, interval) == ("max", "1mo") and symbol in ("^N225", "^GSPC", "^NDX"):
+        interval = "3mo"                             # 古い銘柄は黙って3ヶ月足を返す（実物の癖）
+    return _yahoo_payload(symbol, rng, interval)
+
+
+def _yahoo_payload(symbol, rng, interval):
     """Yahoo のチャートAPIと同じ形を作る。
     月足・週足のタイムスタンプは「期間の初日の現地0時」で、終値は期間最後の値。"""
     start, fn, off = YAHOO_START[symbol], YAHOO_TRUE[symbol], YAHOO_OFFSET[symbol]
@@ -121,12 +135,16 @@ def yahoo_payload(symbol, rng, interval):
         local = dt.datetime(day.year, day.month, day.day, hour)
         return int((local - dt.datetime(1970, 1, 1)).total_seconds()) - off
 
-    if interval == "1mo":
+    if interval in ("1mo", "3mo"):
         d = start.replace(day=1)
         while d <= TODAY:
             stamps.append(stamp(d))
-            closes.append(fn(min(month_end(d), TODAY)))
-            d = month_end(d) + dt.timedelta(days=1)
+            if off < 0 and 4 <= d.month <= 10:
+                stamps[-1] -= 3600                   # 米国の夏時間。gmtoffset は冬の値のまま
+            for _ in range(1 if interval == "1mo" else 3):
+                last = month_end(d)
+                d = last + dt.timedelta(days=1)
+            closes.append(fn(min(last, TODAY)))
     elif interval == "1wk":
         d = max(start, TODAY - dt.timedelta(days=5 * 365))
         d = d - dt.timedelta(days=d.weekday())        # 月曜
@@ -142,7 +160,7 @@ def yahoo_payload(symbol, rng, interval):
                 closes.append(fn(d))
             d += dt.timedelta(days=1)
     return json.dumps({"chart": {"result": [{
-        "meta": {"gmtoffset": off},
+        "meta": {"gmtoffset": off, "dataGranularity": interval},
         "timestamp": stamps,
         "indicators": {"quote": [{"close": closes}]},
     }], "error": None}})
@@ -229,7 +247,23 @@ def bls_json(y0, y1):
                        "Results": {"series": [{"seriesID": "CUUR0000SA0", "data": data}]}})
 
 
-def shiller_long(cape_filled=False, split_header=False):
+def jpx_year_table():
+    """JPX の TOPIX 年次表。和暦・西暦・年初・最高・月日・最低・月日・年末。"""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([None] * 8)
+    ws.append(["年", None, "年初", "最高", "月日", "最低", "月日", "年(月）末"])
+    for y in range(1949, TODAY.year + 1):
+        v = true_topix(min(dt.date(y, 12, 31), TODAY))
+        ws.append([y, y, v, v * 1.1, 1, v * 0.9, 1, v])
+    ws.append(["Copyright"] + [None] * 7)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def shiller_long(cape_filled=False, split_header=False, fraction=False):
     """Shiller の ie_data と同じ並びの Excel（1871-01 〜 今月）。"""
     import openpyxl
     wb = openpyxl.Workbook()
@@ -255,7 +289,11 @@ def shiller_long(cape_filled=False, split_header=False):
         g = 4.0 + 1.5 * math.sin(k / 80.0)
         last = (y, m) == (TODAY.year, TODAY.month)
         # 実物と同じく、CAPE は10年ぶんの利益がそろう1881年から埋まっている
-        ws.append([y + m / 100.0, p, 1.0, None if last else e, c, 0, g, p,
+        if fraction:                                 # 実物の Date Fraction 列（1月=.0417）しか見出しがない
+            stamp = y + (m - 0.5) / 12.0
+        else:
+            stamp = y + m / 100.0
+        ws.append([stamp, p, 1.0, None if last else e, c, 0, g, p,
                    (20.0 + (k % 20)) if (cape_filled and k >= 120) else None, 2.0])
         k += 1
         m += 1
@@ -317,7 +355,7 @@ def fake_get(url, timeout=25, tries=2, **kw):
         if sym not in YAHOO_START:
             return FakeResponse(json.dumps({"chart": {"result": None,
                                                       "error": {"description": "Not found"}}}))
-        return FakeResponse(yahoo_payload(sym, q["range"][0], q["interval"][0]))
+        return FakeResponse(yahoo_payload(sym, q.get("range", ["全期間"])[0], q["interval"][0]))
 
     if "nikkei_stock_average_daily_jp.csv" in url:
         if STATE["nikkei_official_bad"]:             # 列を取り違えた想定（全部2倍）
@@ -358,9 +396,14 @@ def fake_get(url, timeout=25, tries=2, **kw):
         return FakeResponse(STATE["shiller_blob"] or shiller_long())
     if "jpx.co.jp" in url:
         if url.endswith(".csv"):
-            return FakeResponse("指数名,月末値\nTOPIX,4000.00\n".encode("cp932"), encoding="cp932")
-        C.get.last_error = "HTTP 403"
-        return None
+            d = TODAY.replace(day=1) - dt.timedelta(days=1)
+            while d.weekday() > 4:
+                d -= dt.timedelta(days=1)
+            return FakeResponse(("日付,指数名称,指数値,前月比較（幅）,前月比較（率）\n%s,TOPIX,%.2f,1,1%%\n"
+                                 "%s,TOPIX Core30,2031.40,1,1%%\n"
+                                 % (d.strftime("%Y%m%d"), true_topix(d), d.strftime("%Y%m%d")))
+                                .encode("cp932"), encoding="cp932")
+        return FakeResponse(jpx_year_table())
     if "multpl.com" in url:
         return FakeResponse(BOTWALL)
     if "fred.stlouisfed.org" in url:
@@ -379,6 +422,10 @@ def main():
 
     print("\n[1] Yahoo Finance（月足・週足・日足の日付の付け方）")
     m = C.yahoo_chart("^N225", "max", "1mo")
+    us = C.yahoo_chart("^GSPC", "max", "1mo")
+    check("米国の夏時間でも前の月にずれない",
+          all(abs(us[d] - true_spx(dt.date.fromisoformat(d))) < 0.02 for d in us if d < TODAY.isoformat())
+          and "2009-07-31" in us and "2009-12-31" in us)
     check("月足は1965年から取れる", min(m) <= "1965-01-31", min(m))
     d0 = "1990-06-30"
     check("月足は月末の日付になる（東京の月初0時がUTCで前月にずれない）", d0 in m,
@@ -388,6 +435,9 @@ def main():
     fri = [k for k in w if dt.date.fromisoformat(k).weekday() == 4]
     check("週足は金曜の日付になる", len(fri) >= len(w) - 1, "%d/%d" % (len(fri), len(w)))
     y = C.fetch_yahoo(["^N225"])
+    check("直近1年は取引日の点だけ（休日に値を作らない）",
+          all(dt.date.fromisoformat(d).weekday() < 5 for d in y
+              if d >= (TODAY - dt.timedelta(days=360)).isoformat()))
     check("余計な桁を丸める（64611.1484375 → 64611.15）", C.tidy(64611.1484375) == 64611.15)
     check("ドル円の小数3桁は削らない（158.985 のまま）", C.tidy(158.985) == 158.985
           and C.tidy(158.98500001) == 158.985)
@@ -457,6 +507,9 @@ def main():
             want = round((sh["price"][last] / sh["cpi"][last]) / (sum(win) / len(win)), 2)
             check("[%s] 計算した CAPE が定義と一致" % label,
                   abs(sh["cape"][last] - want) < 0.02, "%s / %s" % (sh["cape"][last], want))
+    normal = C.fetch_shiller()
+    STATE["shiller_blob"] = shiller_long(True, split_header=True, fraction=True)
+    check("日付が「年の小数」の列でも、全部の月が正しい月に入る", C.fetch_shiller() == normal)
     STATE["shiller_blob"] = SHILLER_XLS_SMALL
     sh_small = C.fetch_shiller()
     check("3ヶ月しかなければ CAPE を作らない", sh_small.get("cape") == {}, sh_small.get("cape"))
@@ -493,39 +546,28 @@ def main():
                   {"per": {"2026-09-24": 17.3, "2026-09-25": 17.1}})["per"]
     check("当月ぶんしか取れない系列は、過去の積み上げが残る", len(acc) == 4, sorted(acc))
 
-    print("\n[10] TOPIX の穴埋め（ETF×倍率）")
-    real = C.fetch_yahoo(["^TPX"])
-    etf = C.fetch_yahoo(["1306.T"])
-    check("本物は2021年からしかない（再現）", min(real) >= "2021-04-01", min(real))
-    tp, filled = C.splice_topix(real, etf, {})
-    check("ETFで2001年まで遡れる", min(tp) <= "2001-07-31", min(tp))
-    check("本物がある日は本物のまま", all(tp[d] == real[d] for d in real))
-    errs = sorted(abs(tp[d] / true_topix(dt.date.fromisoformat(d)) - 1)
-                  for d in tp if d < min(real))
-    check("補った区間の誤差は中央値1%未満", errs[len(errs) // 2] < 0.01,
-          "中央値 %.2f%% / 最大 %.2f%%" % (errs[len(errs) // 2] * 100, errs[-1] * 100))
-    STATE["yahoo_tpx_ok"] = False
-    real_none = C.fetch_yahoo(["^TPX", "998405.T", "^TOPX"])
-    saved_anchors = C.TOPIX_ANCHORS
-    C.TOPIX_ANCHORS = {}
-    tp2, _ = C.splice_topix(real_none, etf, {})
-    check("本物も基準点も前回分もなければ補わない（倍率を決められない）", tp2 == {})
-    tp3, _ = C.splice_topix(real_none, etf, real)
-    check("前回保存した本物で較正して補える", len(tp3) > 100, "%d点" % len(tp3))
+    print("\n[10] TOPIX（ETFからの換算）")
+    def worst(tp):
+        return max(abs(tp[d] / true_topix(dt.date.fromisoformat(d)) - 1) for d in tp)
 
-    # 2026-09-28 に実際に起きたこと：Yahoo の ^TPX が404、前回の保存もほぼ空。
-    # 固定の基準点（実測5日分）だけで較正して、2001年まで補えること
-    days5 = sorted(d for d in etf if d <= TODAY.isoformat())[-30:-25]
-    C.TOPIX_ANCHORS = {d: true_topix(dt.date.fromisoformat(d)) for d in days5}
-    tp4, _ = C.splice_topix(real_none, etf, {})
-    check("基準点5日分だけで2001年まで補える", tp4 and min(tp4) <= "2001-07-31",
-          min(tp4) if tp4 else "なし")
-    errs4 = sorted(abs(tp4[d] / true_topix(dt.date.fromisoformat(d)) - 1) for d in tp4)
-    check("基準点だけで較正しても誤差は中央値2%未満", errs4[len(errs4) // 2] < 0.02,
-          "中央値 %.2f%% / 最大 %.2f%%" % (errs4[len(errs4) // 2] * 100, errs4[-1] * 100))
-    check("基準点そのものは本物の値のまま残す", all(tp4[d] == C.TOPIX_ANCHORS[d] for d in days5))
-    C.TOPIX_ANCHORS = saved_anchors
-    STATE["yahoo_tpx_ok"] = True
+    real = C.fetch_yahoo(["^TPX"])
+    etfs = [C.fetch_yahoo([sym]) for sym in C.TOPIX_ETFS]
+    official = C.fetch_jpx_topix()
+    check("JPXの年末値は去年まで（今年の行は年末ではない）",
+          max(d for d in official if d.endswith("-12-31")) == "%d-12-31" % (TODAY.year - 1))
+    check("JPXの月末値も取れる（Core30 と取り違えない）", len(official) == TODAY.year - 1949 + 1
+          and abs(official[max(official)] - true_topix(dt.date.fromisoformat(max(official)))) < 0.01)
+    tp, filled = C.splice_topix(real, etfs, official)
+    check("本物がある日は本物のまま", all(tp[d] == real[d] for d in real))
+    tp, filled = C.splice_topix({}, etfs, official)
+    check("本物がなくても2001年まで遡れる", min(tp) <= "2001-07-31", min(tp))
+    check("誤差は最大でも2%未満（年とともに比が動いても）", worst(tp) < 0.02, "最大 %.2f%%" % (worst(tp) * 100))
+    check("分割の調整もれの日は捨てる", not any(d.isoformat() in tp for d in BROKEN_DAYS))
+    check("ETFの点は壊れた日を除いて全部使う（日付が飛ばない）",
+          len(tp) >= len(set(etfs[0]) | {d for d in etfs[1] if d < min(etfs[0])}) - len(BROKEN_DAYS))
+    check("公表値がある日は公表値", tp[max(official)] == official[max(official)])
+    check("JPXが落ちても固定の基準点だけで換算できる", len(C.splice_topix({}, etfs, {})[0]) == len(tp))
+    check("ETFが全部落ちたら作らない", C.splice_topix({}, [{}, {}], official) == ({}, None))
 
     print("\n[11] 間引き")
     col = {}
@@ -605,7 +647,7 @@ def main():
     check("日本10年金利は1974年から", first["jp10y"] <= 19740930, first["jp10y"])
     check("日経平均は1965年から", first["nikkei"] <= 19650131, first["nikkei"])
     check("TOPIX は2001年から（ETFで補った）", first["topix"] <= 20010731, first["topix"])
-    check("TOPIX の出どころに換算区間を書く", "1306" in out["meta"]["topix"]["source"],
+    check("TOPIX の出どころに換算区間を書く", "ETF" in out["meta"]["topix"]["source"],
           out["meta"]["topix"]["source"])
     check("ドル建てTOPIX", len(out["series"]["topix_usd"]["t"]) > 100)
     check("ナスダック100は1985年から", first["ndx"] <= 19851031, first["ndx"])
@@ -632,12 +674,20 @@ def main():
     kb = os.path.getsize(C.OUT_PATH) / 1024.0
     check("ファイルが重すぎない（400KB未満）", kb < 400, "%.0f KB / 合計 %d点" % (kb, st["total_points"]))
     check("偵察の結果が記録されている", any("[偵察] 日経PERアーカイブ" in l for l in st["diag"]) and
-          any("[偵察] JPX" in l for l in st["diag"]))
+          any("公表値 ← JPX" in l for l in st["diag"]))
+
+    ntv = out["series"]["nt"]["v"]
+    check("NT倍率は全期間で本当の値(14)の±3%に収まる", min(ntv) > 13.58 and max(ntv) < 14.42,
+          "%s〜%s" % (min(ntv), max(ntv)))
 
     print("\n[15] 2回目（新形式から読み戻しても崩れない）")
     before = json.load(open(C.OUT_PATH, encoding="utf-8"))
     C.DIAG[:] = []
     C.NOTES[:] = []
+    # 前回の保存に桁違いの値が混じっていても、持ち越さないこと
+    dirty = json.loads(json.dumps(before))
+    dirty["series"]["topix"]["v"][5] *= 10
+    json.dump(dirty, open(C.OUT_PATH, "w", encoding="utf-8"))
     C.main()
     after = json.load(open(C.OUT_PATH, encoding="utf-8"))
     same = all(before["series"][k] == after["series"][k] for k in C.META)
@@ -652,7 +702,7 @@ def main():
     down = json.load(open(C.OUT_PATH, encoding="utf-8"))
     check("金は Yahoo に切り替えるか前回値を保つ", len(down["series"]["gold"]["t"]) >=
           len(after["series"]["gold"]["t"]) * 0.9)
-    check("TOPIX は前回の本物で較正して補い続ける",
+    check("TOPIX の本物が取れなくても換算で続ける",
           down["series"]["topix"]["t"][0] == after["series"]["topix"]["t"][0])
     STATE["lbma_ok"] = True
     STATE["yahoo_tpx_ok"] = True
