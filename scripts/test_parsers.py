@@ -106,12 +106,12 @@ def true_usdjpy(d):
 
 # 取得先ごとの「いつから持っているか」
 YAHOO_START = {"^N225": dt.date(1965, 1, 5), "^TPX": dt.date(2021, 4, 1),
-               "1348.T": dt.date(2009, 5, 14), "1305.T": dt.date(2001, 7, 13), "^GSPC": dt.date(1927, 12, 30), "^NDX": dt.date(1985, 10, 1),
+               "1348.T": dt.date(2009, 5, 14), "1305.T": dt.date(2001, 7, 13), "^GSPC": dt.date(1927, 12, 30), "^NDX": dt.date(1985, 10, 1), "^SOX": dt.date(1994, 5, 4),
                "JPY=X": dt.date(1996, 10, 30)}
 YAHOO_TRUE = {"^N225": true_nikkei, "^TPX": true_topix, "1348.T": broken_etf, "1305.T": true_etf,
-              "^GSPC": true_spx, "^NDX": true_ndx, "JPY=X": true_usdjpy}
+              "^GSPC": true_spx, "^NDX": true_ndx, "^SOX": true_ndx, "JPY=X": true_usdjpy}
 YAHOO_OFFSET = {"^N225": 32400, "^TPX": 32400, "1348.T": 32400, "1305.T": 32400,   # 東京 UTC+9
-                "^GSPC": -14400, "^NDX": -14400, "JPY=X": 3600}
+                "^GSPC": -14400, "^NDX": -14400, "^SOX": -14400, "JPY=X": 3600}
 
 
 def month_end(d):
@@ -153,7 +153,8 @@ def _yahoo_payload(symbol, rng, interval):
             closes.append(fn(min(d + dt.timedelta(days=4), TODAY)))
             d += dt.timedelta(days=7)
     else:
-        d = max(start, TODAY - dt.timedelta(days=365))
+        # 開始日つきの頼み方（長い日足）なら2004年から、range=1y なら直近1年
+        d = max(start, dt.date(2004, 1, 1) if rng == "全期間" else TODAY - dt.timedelta(days=365))
         while d <= TODAY:
             if d.weekday() < 5:
                 stamps.append(stamp(d, 9))
@@ -546,6 +547,21 @@ def main():
                   {"per": {"2026-09-24": 17.3, "2026-09-25": 17.1}})["per"]
     check("当月ぶんしか取れない系列は、過去の積み上げが残る", len(acc) == 4, sorted(acc))
 
+    print("\n[9c] 200日線からの離れ具合")
+    days = [(dt.date(2020, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(400)]
+    flat = C.dev_from_ma({d: 100.0 for d in days})
+    check("200点そろうまでは出さない", min(flat) == days[199] and len(flat) == 201, min(flat))
+    check("値が動かなければ 0%", set(flat.values()) == {0.0})
+    import random
+    rnd = random.Random(1)
+    col = {d: 100 + rnd.random() * 30 for d in days}
+    want = {days[i]: round((col[days[i]] / (sum(col[x] for x in days[i - 199:i + 1]) / 200) - 1) * 100, 2)
+            for i in range(199, 400)}
+    got = C.dev_from_ma(col)
+    check("定義どおりの計算と一致", all(abs(got[d] - want[d]) < 0.011 for d in want) and len(got) == len(want))
+    long_ = C.yahoo_chart("^N225", "long", "1d")
+    check("長い日足は2004年から", min(long_) == "2004-01-01", min(long_))
+
     print("\n[10] TOPIX（ETFからの換算）")
     def worst(tp):
         return max(abs(tp[d] / true_topix(dt.date.fromisoformat(d)) - 1) for d in tp)
@@ -672,7 +688,7 @@ def main():
         if s["t"] != sorted(s["t"]) or len(s["t"]) != len(set(s["t"])):
             check("%s の日付が昇順で重複なし" % k, False)
     kb = os.path.getsize(C.OUT_PATH) / 1024.0
-    check("ファイルが重すぎない（400KB未満）", kb < 400, "%.0f KB / 合計 %d点" % (kb, st["total_points"]))
+    check("ファイルが重すぎない（600KB未満）", kb < 600, "%.0f KB / 合計 %d点" % (kb, st["total_points"]))
     check("偵察の結果が記録されている", any("[偵察] 日経PERアーカイブ" in l for l in st["diag"]) and
           any("公表値 ← JPX" in l for l in st["diag"]))
 

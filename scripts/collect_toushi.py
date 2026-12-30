@@ -143,6 +143,7 @@ META = {
     "topix":       dict(label="TOPIX",             unit="pt",   group="price", expensive_high=None, source="Yahoo Finance ^TPX"),
     "spx":         dict(label="S&P500",            unit="pt",   group="price", expensive_high=None, source="Yahoo Finance ^GSPC / Shiller"),
     "ndx":         dict(label="ナスダック100",     unit="pt",   group="price", expensive_high=None, source="Yahoo Finance ^NDX"),
+    "sox":         dict(label="SOX（半導体指数）", unit="pt",   group="price", expensive_high=None, source="Yahoo Finance ^SOX"),
     "gold":        dict(label="金",                unit="$/oz", group="price", expensive_high=None, source="LBMA 金価格(PM)"),
     "silver":      dict(label="銀",                unit="$/oz", group="price", expensive_high=None, source="LBMA 銀価格"),
     "usdjpy":      dict(label="ドル円",            unit="円",   group="price", expensive_high=None, source="Yahoo Finance JPY=X"),
@@ -160,6 +161,8 @@ META = {
     "jp_cpi_yoy":  dict(label="日本CPI 前年比",    unit="%",    group="rate",  expensive_high=None, source="FRED JPNCPIALLMINMEI"),
 
     "nt":          dict(label="NT倍率",            unit="倍",   group="ratio", expensive_high=None, source="日経平均 ÷ TOPIX"),
+    "ndx_spx":     dict(label="ナスダック100 ÷ S&P500", unit="倍", group="ratio", expensive_high=None, source="ナスダック100 ÷ S&P500"),
+    "sox_spx":     dict(label="SOX ÷ S&P500",      unit="倍",   group="ratio", expensive_high=None, source="SOX ÷ S&P500"),
     "gsr":         dict(label="金銀比価",          unit="倍",   group="ratio", expensive_high=None, source="金 ÷ 銀"),
     "nikkei_usd":  dict(label="ドル建て日経",      unit="$",    group="fx", expensive_high=None, source="日経平均 ÷ その日のドル円"),
     "topix_usd":   dict(label="ドル建てTOPIX",     unit="$",    group="fx", expensive_high=None, source="TOPIX ÷ その日のドル円"),
@@ -170,8 +173,18 @@ META = {
     "ys_us":       dict(label="米国 イールドスプレッド", unit="%", group="spread", expensive_high=False, source="100÷S&P500PER − 米10年金利"),
 }
 
+# 200日線（過去200営業日の終値の平均）から何%離れているか。画面の「ずれ」タブで使う。
+MA_DAYS = 200
+DEV200 = {"d200_nikkei": ("日経平均", "nikkei"), "d200_topix": ("TOPIX", "topix"),
+          "d200_spx": ("S&P500", "spx"), "d200_ndx": ("ナスダック100", "ndx"),
+          "d200_sox": ("SOX（半導体）", "sox")}
+for _key, (_name, _base) in DEV200.items():
+    META[_key] = dict(label=_name, unit="%", group="dev", expensive_high=None,
+                      source="Yahoo Finance の日足から計算（終値 ÷ 200日平均 − 1）")
+META["d200_topix"]["source"] = "TOPIX連動ETFから換算した日足から計算（終値 ÷ 200日平均 − 1）"
+
 # 計算で作る系列。取得はしない。
-DERIVED = ("bei10", "nt", "gsr", "nikkei_usd", "topix_usd", "spx_jpy", "ndx_jpy",
+DERIVED = ("bei10", "nt", "ndx_spx", "sox_spx", "gsr", "nikkei_usd", "topix_usd", "spx_jpy", "ndx_jpy",
            "nikkei_gold", "ys_jp", "ys_us")
 
 
@@ -247,6 +260,7 @@ def etf_to_topix(etf, anchors):
 # ---------------------------------------------------------------------------
 
 YAHOO_EPOCH = -2208988800          # 1900-01-01（全期間を頼むときの開始日）
+YAHOO_DAILY_FROM = 1072915200      # 2004-01-01（200日線の計算に使う長い日足の開始日）
 
 
 def yahoo_chart(symbol, rng, interval):
@@ -254,6 +268,8 @@ def yahoo_chart(symbol, rng, interval):
     # （6月末の値に4月の日付が付いてしまう）。全期間は開始日と終了日で頼む。
     if rng == "max":
         window = "period1=%d&period2=%d" % (YAHOO_EPOCH, int(time.time()))
+    elif rng == "long":                              # 2004年からの日足
+        window = "period1=%d&period2=%d" % (YAHOO_DAILY_FROM, int(time.time()))
     else:
         window = "range=%s" % rng
     for host in ("query2", "query1"):
@@ -323,6 +339,20 @@ def fetch_yahoo(symbols):
              % (sym, len(monthly), len(weekly), len(daily), len(merged), span(merged)))
         return merged
     return {}
+
+
+def dev_from_ma(col, days=MA_DAYS):
+    """終値が、その日までの days 営業日の平均から何%離れているか。
+    間引いた後のデータでは計算できないので、日足の全部がそろっているここで計算する。"""
+    ds = sorted(col)
+    out, total = {}, 0.0
+    for i, d in enumerate(ds):
+        total += col[d]
+        if i >= days:
+            total -= col[ds[i - days]]
+        if i >= days - 1:
+            out[d] = round((col[d] / (total / days) - 1.0) * 100.0, 2)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -923,6 +953,17 @@ def collect():
     print("■ ナスダック100")
     raw["ndx"] = try_sources("ndx", [("Yahoo Finance", lambda: fetch_yahoo(["^NDX"]))])
 
+    print("■ SOX（フィラデルフィア半導体指数）")
+    raw["sox"] = try_sources("sox", [("Yahoo Finance", lambda: fetch_yahoo(["^SOX"]))])
+
+    print("■ 200日線の計算に使う長い日足")
+    raw["_daily"] = {}
+    for base, sym in (("nikkei", "^N225"), ("spx", "^GSPC"), ("ndx", "^NDX"), ("sox", "^SOX")):
+        raw["_daily"][base] = yahoo_chart(sym, "long", "1d")
+        diag("  %s 日足: %d点 (%s)" % (META[base]["label"], len(raw["_daily"][base]),
+                                       span(raw["_daily"][base])))
+    raw["_topix_etfs_daily"] = [yahoo_chart(sym, "long", "1d") for sym in TOPIX_ETFS]
+
     print("■ 金・銀（LBMA）")
     raw["gold"] = try_sources("gold", [
         ("LBMA", lambda: fetch_lbma("gold_pm")),
@@ -1174,6 +1215,8 @@ def add_derived(table):
 
     ratio("bei10", "real10", "dgs10", 7, lambda r, n: round(n - r, 2))
     ratio("nt", "topix", "nikkei", 7, lambda t, n: round(n / t, 3) if t else None)
+    ratio("ndx_spx", "ndx", "spx", 7, lambda n, s: round(n / s, 3) if s else None)
+    ratio("sox_spx", "sox", "spx", 7, lambda x, s: round(x / s, 3) if s else None)
     ratio("gsr", "gold", "silver", 7, lambda gd, sv: round(gd / sv, 2) if sv else None)
     # ドル換算は「その日のドル円」で割る。円安で上がっただけなのかを見分けるため
     ratio("nikkei_usd", "nikkei", "usdjpy", 7, lambda n, fx: round(n / fx, 2) if fx else None)
@@ -1203,6 +1246,13 @@ def main():
         previous.pop("topix", None)                  # 全期間を作り直せたので前回の換算値は残さない
     else:
         NOTES.append("TOPIX を取得できませんでした（前回値を保持）")
+    daily = fresh.pop("_daily", {})
+    daily["topix"] = splice_topix({}, fresh.pop("_topix_etfs_daily", []), official)[0]
+    for key, (_name, base) in DEV200.items():
+        fresh[key] = dev_from_ma(daily.get(base) or {})
+        if not fresh[key]:
+            NOTES.append("%s の200日線からのずれを計算できませんでした（前回値を保持）" % META[base]["label"])
+
     if filled_span and real_topix:
         META["topix"]["source"] = ("Yahoo Finance ^TPX（%s〜%s は TOPIX連動ETF から換算）"
                                    % (filled_span[0][:7], filled_span[1][:7]))

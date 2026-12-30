@@ -51,7 +51,7 @@ header{
 }
 .tabs::-webkit-scrollbar{display:none}
 .tab{
-  flex:1 0 auto; min-width:60px; min-height:44px; padding:0 12px;
+  flex:1 0 auto; min-width:50px; min-height:44px; padding:0 10px;
   border:0; background:transparent; color:var(--muted);
   font:600 15px/1 inherit; border-radius:10px; cursor:pointer; white-space:nowrap;
 }
@@ -177,6 +177,26 @@ textarea{
 }
 .btn:active{opacity:.6}
 .btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+
+/* ===== 普段からのずれ ===== */
+.zrow{padding:12px 14px;border-top:1px solid var(--line)}
+.zrow:first-child{border-top:0}
+.ztop{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.ztop .nm{font-size:15px;font-weight:600}
+.zflag{font-size:12px;font-weight:700;padding:3px 9px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+.znum{display:flex;justify-content:space-between;align-items:baseline;gap:4px 10px;flex-wrap:wrap;
+  margin-top:4px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.znum b{font-size:20px;color:var(--fg)}
+.znum .d{color:var(--fg);font-weight:600}
+.zbar{position:relative;height:8px;border-radius:999px;background:var(--line);margin:12px 0 5px}
+.zbar .ok{position:absolute;left:33.333%;width:33.333%;top:0;bottom:0;background:var(--mid);opacity:.45}
+.zbar .tk{position:absolute;top:-3px;bottom:-3px;width:1px;background:var(--muted)}
+.zends{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+.zsub{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5;font-variant-numeric:tabular-nums}
+.usual{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.5;font-variant-numeric:tabular-nums}
+.usual b{color:var(--fg)}
+.alert{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:14px;line-height:1.7}
+.lead{font-size:13px;color:var(--muted);line-height:1.7;margin:14px 0 0}
 
 /* ===== 状態表示 ===== */
 .state{padding:40px 14px;text-align:center;color:var(--muted);font-size:15px;line-height:1.8}
@@ -372,6 +392,104 @@ function judge(pos, expensiveHigh){
   return           {t:"割安",     c:"var(--cold)"};
 }
 
+/* ---------- 普段（過去n年の平均）からのずれ ----------
+   ずれの大きさ z = (いまの値 − 平均) ÷ 標準偏差。クオンツがよく使う「zスコア」。
+   |z| が2以上なら「大きくずれ」、1以上なら「ややずれ」。基準を変えるときは zFlag() を直す。
+   5年を主、10年を控えにする（MSCIの検証が5年、FactSetの週報が5年と10年の平均を使うため）。
+   画面上部の期間ボタンとは連動させない（期間を変えるたびに「普段」が変わると比べられない）。 */
+var ZYEARS = 5, ZLONG = 10;
+var ZGROUPS = {dev:1, ratio:1, value:1, spread:1, rate:1};   /* 株価や為替そのものは上がり続けるので対象外 */
+
+function deviation(key, years){
+  var all = allPoints(key);
+  if(!all.length) return {z:null, reason:"まだデータがありません"};
+  var last = all[all.length-1], from = last.ms - years * 365.25 * DAY, w = [];
+  for(var i=0;i<all.length;i++) if(all[i].ms >= from) w.push(all[i]);
+  if((last.ms - w[0].ms) < years * 365.25 * DAY * 0.9)
+    return {z:null, cur:last.v, ms:last.ms, reason:"記録が" + ym(all[0].ms) + "からで、" + years + "年の平均はまだ出せません"};
+  var s = samples(w, years * 365.25), mean = 0, sq = 0;
+  for(var j=0;j<s.length;j++) mean += s[j] / s.length;
+  for(var k=0;k<s.length;k++) sq += (s[k] - mean) * (s[k] - mean) / s.length;
+  var sd = Math.sqrt(sq);
+  if(!sd) return {z:null, cur:last.v, ms:last.ms, reason:"値が動いていないため出せません"};
+  return {z:(last.v - mean) / sd, mean:mean, sd:sd, cur:last.v, ms:last.ms, from:from};
+}
+function zFlag(z){
+  var a = Math.round(Math.abs(z) * 10) / 10, up = z > 0;      /* 画面の表示（小数1桁）と判定をそろえる */
+  if(a >= 2) return {t:"大きくずれ（" + (up ? "高い" : "低い") + "）", c:up ? "var(--hot)" : "var(--cold)", big:true};
+  if(a >= 1) return {t:"ややずれ（" + (up ? "高め" : "低め") + "）", c:up ? "var(--warm)" : "var(--cool)"};
+  return {t:"普段の範囲", c:"var(--mid)"};
+}
+function signed(v, d){ return (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(d); }
+/* 差の書き方：もともと%の指標は引き算（ポイント）、それ以外は比率（%） */
+function gapText(d, unit){
+  return unit === "%" ? signed(d.cur - d.mean, 1) + "ポイント"
+                      : signed((d.cur / d.mean - 1) * 100, 1) + "%";
+}
+
+/* ずれタブの1行 */
+function zRowHTML(key){
+  var m = DATA.meta[key];
+  if(!m) return "";
+  var d = deviation(key, ZYEARS), pct = m.unit === "%";
+  var show = function(v){ return m.group === "dev" ? signed(v, 1) : fmt(v, m.unit); };
+  var h = '<div class="zrow"><div class="ztop"><span class="nm">'+m.label+'</span>';
+  if(d.z === null){
+    return h + '<span class="zflag" style="color:var(--muted)">判定なし</span></div>'
+      + (d.cur === undefined ? '' : '<div class="znum"><span>いま <b>'+show(d.cur)+'</b> '+m.unit+'</span></div>')
+      + '<div class="zsub">'+d.reason+'</div></div>';
+  }
+  var f = zFlag(d.z), x = (Math.max(-3, Math.min(3, d.z)) + 3) / 6 * 100;
+  h += '<span class="zflag" style="color:'+f.c+'">'+f.t+'</span></div>'
+    +  '<div class="znum"><span>いま <b>'+show(d.cur)+'</b> '+m.unit+'　普段 '+show(d.mean)+(pct?"%":"")+'</span>'
+    +  '<span class="d">'+gapText(d, m.unit)+'（'+signed(d.z,1)+'σ）</span></div>'
+    +  '<div class="zbar"><span class="ok"></span><span class="tk" style="left:16.667%"></span>'
+    +  '<span class="tk" style="left:83.333%"></span>'
+    +  '<div class="pin" style="left:'+x.toFixed(1)+'%;border-color:'+f.c+'"></div></div>'
+    +  '<div class="zends"><span>低い</span><span>普段</span><span>高い</span></div>';
+  var l = deviation(key, ZLONG), sub = [];
+  sub.push(l.z === null ? ZLONG + "年の平均はまだ出せません"
+                        : ZLONG + "年平均 " + show(l.mean) + (pct?"%":"") + " から " + gapText(l, m.unit) + "（" + signed(l.z,1) + "σ）");
+  if((Date.now() - d.ms) / DAY > 20) sub.push(ym(d.ms) + "時点");
+  return h + '<div class="zsub">'+sub.join("　")+'</div></div>';
+}
+
+/* ずれタブの中身。PERは指数ごとに計算の前提が違うので、その注意も出す */
+var ZSECTIONS = [
+  {t:"200日線からの離れ具合", note:"5つの指数を同じ物差しで", keys:["d200_nikkei","d200_topix","d200_spx","d200_ndx","d200_sox"]},
+  {t:"指数どうしの比", note:"どちらが買われているか", keys:["nt","ndx_spx","sox_spx"]},
+  {t:"PER", note:"", keys:["nikkei_per","spx_per","cape"],
+   foot:"日経平均は予想利益、S&P500は過去12か月の実績利益で計算したPERです。倍率そのものは比べず、それぞれの普段からのずれで比べてください。TOPIX・ナスダック100・SOXは、過去のPERを無料で自由に使える配布元がないため、上の2つで比べます。"}
+];
+function zTabHTML(){
+  var h = '<p class="lead">過去'+ZYEARS+'年の平均を「普段」とし、普段の揺れ幅（標準偏差 σ）の何倍離れているかを出しています。'
+        + '灰色の帯が±1σ、縦線が±2σです。2σを超えたら「大きくずれ」。上の期間ボタンには連動しません。</p>';
+  for(var i=0;i<ZSECTIONS.length;i++){
+    var s = ZSECTIONS[i], b = "";
+    for(var j=0;j<s.keys.length;j++) b += zRowHTML(s.keys[j]);
+    if(!b) continue;
+    h += '<section><h2>'+s.t+(s.note ? '<span>'+s.note+'</span>' : '')+'</h2><div class="card">'+b+'</div>'
+      +  (s.foot ? '<div class="why">'+s.foot+'</div>' : '')+'</section>';
+  }
+  return h;
+}
+
+/* いま「大きくずれ」ているものの一覧（どのタブでも一番上に出す） */
+function alertHTML(){
+  var out = [];
+  for(var key in DATA.meta){
+    var m = DATA.meta[key];
+    if(!ZGROUPS[m.group]) continue;
+    var d = deviation(key, ZYEARS);
+    if(d.z === null || !zFlag(d.z).big) continue;
+    out.push('<b style="color:'+zFlag(d.z).c+'">'+m.label+(m.group === "dev" ? "の200日線からの離れ" : "")
+      +'</b> 普段より'+(d.z > 0 ? "高い" : "低い")+'（'+signed(d.z,1)+'σ）');
+  }
+  return '<div class="alert">' + (out.length
+    ? '普段（'+ZYEARS+'年平均）から大きくずれているもの<br>' + out.join("<br>")
+    : '普段（'+ZYEARS+'年平均）から大きくずれている指標はありません') + '</div>';
+}
+
 /* ---------- 直近の変化（1つ前の実測点との差） ---------- */
 function change(key){
   var pts = allPoints(key);
@@ -502,6 +620,14 @@ function cardHTML(key){
   }else{
     h += '<div class="range"><div class="why">'+pos.reason+'</div></div>';
   }
+  if(ZGROUPS[m.group]){
+    var dv = deviation(key, ZYEARS);
+    if(dv.z !== null){
+      var zf = zFlag(dv.z);
+      h += '<div class="range"><div class="usual">普段（'+ZYEARS+'年平均）<b>'+fmt(dv.mean, m.unit)+'</b> から <b>'
+        +  gapText(dv, m.unit)+'</b>（'+signed(dv.z,1)+'σ）<b style="color:'+zf.c+'"> '+zf.t+'</b></div></div>';
+    }
+  }
 
   h += '<div class="detail">'
     +    chartSVG(pos.pts, pos.from)
@@ -542,7 +668,7 @@ function summaryHTML(){
   }
   if(pending.length) sub += "<br>記録が足りず判定なし：" + pending.join("・");
   return '<div class="summary"><h2>いまの見立て</h2>'
-       + '<div class="verdict">'+line+'</div><p>'+sub+'</p></div>';
+       + '<div class="verdict">'+line+'</div><p>'+sub+'</p>' + alertHTML() + '</div>';
 }
 
 /* ---------- 期間の切り替えボタン ---------- */
@@ -562,6 +688,7 @@ var TABS = [
   {id:"judge", t:"判定", groups:[
       {g:"value",  t:"割安 / 割高", note:"過去の分布の中での位置"},
       {g:"spread", t:"株 vs 債券",  note:"高いほど株が有利"}]},
+  {id:"dev",   t:"ずれ", groups:[]},
   {id:"rate",  t:"金利", groups:[{g:"rate",  t:"金利とインフレ", note:""}]},
   {id:"ratio", t:"比率", groups:[
       {g:"ratio", t:"比率",     note:""},
@@ -617,6 +744,8 @@ function render(){
         +  (tab.groups[i].note ? '<span>'+tab.groups[i].note+'</span>' : '')
         +  '</h2>'+body+'</section>';
     }
+
+    if(tab.id === "dev") h += zTabHTML();
 
     if(tab.id === "memo"){
       /* メモ（端末内にだけ保存される） */
